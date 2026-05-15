@@ -16,6 +16,9 @@
 // under the License.
 
 //! [`ParquetOpener`] for opening Parquet files
+//!
+//! Delta Kernel adds parquet root column adaptation via [`crate::field_id_projection`] when logical
+//! schemas annotate `PARQUET:field_id` (flat tables only — see module docs there).
 
 use crate::page_filter::PagePruningAccessPlanFilter;
 use crate::row_group_filter::RowGroupAccessPlanFilter;
@@ -24,7 +27,7 @@ use crate::{
     apply_file_schema_type_coercions, coerce_int96_to_resolution, row_filter,
 };
 use arrow::array::{RecordBatch, RecordBatchOptions};
-use arrow::datatypes::DataType;
+use arrow::datatypes::{DataType, FieldRef};
 use datafusion_datasource::file_stream::{FileOpenFuture, FileOpener};
 use datafusion_physical_expr::projection::ProjectionExprs;
 use datafusion_physical_expr::utils::reassign_expr_columns;
@@ -120,6 +123,8 @@ pub(super) struct ParquetOpener {
     pub max_predicate_cache_size: Option<usize>,
     /// Whether to read row groups in reverse order
     pub reverse_row_groups: bool,
+    /// Virtual Arrow columns forwarded into [`ArrowReaderOptions::with_virtual_columns`].
+    pub virtual_columns: Vec<FieldRef>,
 }
 
 /// Represents a prepared access plan with optional row selection
@@ -280,6 +285,7 @@ impl FileOpener for ParquetOpener {
 
         let reverse_row_groups = self.reverse_row_groups;
         let preserve_order = self.preserve_order;
+        let virtual_columns = self.virtual_columns.clone();
 
         Ok(Box::pin(async move {
             #[cfg(feature = "parquet_encryption")]
@@ -350,6 +356,9 @@ impl FileOpener for ParquetOpener {
             // underlying reader.
             let mut options =
                 ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Skip);
+            if !virtual_columns.is_empty() {
+                options = options.with_virtual_columns(virtual_columns.clone())?;
+            }
             #[cfg(feature = "parquet_encryption")]
             if let Some(fd_val) = file_decryption_properties {
                 options = options.with_file_decryption_properties(Arc::clone(&fd_val));
@@ -403,6 +412,15 @@ impl FileOpener for ParquetOpener {
                 )?;
             }
 
+            // Delta Kernel / column-mapping reads: logical schemas attach `PARQUET:field_id` at root
+            // columns while parquet footers retain distinct physical names. Clone the decoded physical
+            // schema but rename roots for [`DefaultPhysicalExprAdapter`] + downstream column re-bind.
+            let adapted_physical_for_adapter =
+                crate::field_id_projection::maybe_adapt_physical_schema_for_parquet_field_ids(
+                    &logical_file_schema,
+                    &physical_file_schema,
+                )?;
+
             // Adapt the projection & filter predicate to the physical file schema.
             // This evaluates missing columns and inserts any necessary casts.
             // After rewriting to the file schema, further simplifications may be possible.
@@ -421,9 +439,10 @@ impl FileOpener for ParquetOpener {
             if needs_rewrite {
                 let rewriter = expr_adapter_factory.create(
                     Arc::clone(&logical_file_schema),
-                    Arc::clone(&physical_file_schema),
+                    Arc::clone(&adapted_physical_for_adapter),
                 )?;
-                let simplifier = PhysicalExprSimplifier::new(&physical_file_schema);
+                let simplifier =
+                    PhysicalExprSimplifier::new(adapted_physical_for_adapter.as_ref());
                 predicate = predicate
                     .map(|p| simplifier.simplify(rewriter.rewrite(p)?))
                     .transpose()?;
@@ -612,8 +631,25 @@ impl FileOpener for ParquetOpener {
             // metrics from the arrow reader itself
             let arrow_reader_metrics = ArrowReaderMetrics::enabled();
 
-            let indices = projection.column_indices();
-            let mask = ProjectionMask::roots(builder.parquet_schema(), indices);
+            // Arrow virtual columns (native row numbers, etc.) extend the Arrow decode schema but do
+            // not correspond to additional Parquet roots on `SchemaDescriptor`. Projection indices are
+            // logical indices into the merged Arrow schema; filter down to parquet roots before
+            // building the leaf mask (matches upstream discussion around DF #20133).
+            //
+            // When virtual columns are enabled, arrow-rs expects an unconstrained parquet projection
+            // (`ProjectionMask::all`) so synthesized columns survive late projection — narrowing only to
+            // referenced parquet roots drops virtual outputs from the decode stream.
+            let mask = if !virtual_columns.is_empty() {
+                ProjectionMask::all()
+            } else {
+                let parquet_root_len = builder.parquet_schema().root_schema().get_fields().len();
+                let indices: Vec<usize> = projection
+                    .column_indices()
+                    .into_iter()
+                    .filter(|&idx| idx < parquet_root_len)
+                    .collect();
+                ProjectionMask::roots(builder.parquet_schema(), indices)
+            };
 
             let stream = builder
                 .with_projection(mask)
@@ -632,11 +668,20 @@ impl FileOpener for ParquetOpener {
             // See note below about file vs. output schema.
             let replace_schema = !stream_schema.eq(&output_schema);
 
+            let stream_schema_for_reassign = Arc::new(
+                crate::field_id_projection::align_stream_schema_column_names_for_logical_projection(
+                    stream_schema.as_ref(),
+                    adapted_physical_for_adapter.as_ref(),
+                    physical_file_schema.as_ref(),
+                )?,
+            );
+
             // Rebase column indices to match the narrowed stream schema.
             // The projection expressions have indices based on physical_file_schema,
             // but the stream only contains the columns selected by the ProjectionMask.
-            let projection = projection
-                .try_map_exprs(|expr| reassign_expr_columns(expr, &stream_schema))?;
+            let projection = projection.try_map_exprs(|expr| {
+                reassign_expr_columns(expr, stream_schema_for_reassign.as_ref())
+            })?;
 
             let projector = projection.make_projector(&stream_schema)?;
 
@@ -1209,6 +1254,7 @@ mod test {
                 max_predicate_cache_size: self.max_predicate_cache_size,
                 reverse_row_groups: self.reverse_row_groups,
                 preserve_order: self.preserve_order,
+                virtual_columns: Vec::new(),
             }
         }
     }

@@ -32,8 +32,9 @@ use datafusion_common::config::EncryptionFactoryOptions;
 use datafusion_datasource::as_file_source;
 use datafusion_datasource::file_stream::FileOpener;
 
-use arrow::datatypes::TimeUnit;
+use arrow::datatypes::{FieldRef, TimeUnit};
 use datafusion_common::DataFusionError;
+use datafusion_common::Result;
 use datafusion_common::config::TableParquetOptions;
 use datafusion_datasource::TableSchema;
 use datafusion_datasource::file::FileSource;
@@ -293,6 +294,11 @@ pub struct ParquetSource {
     /// so we still need to sort them after reading, so the reverse scan is inexact.
     /// Used to optimize ORDER BY ... DESC on sorted data.
     reverse_row_groups: bool,
+    /// Optional Arrow virtual columns merged into [`parquet::arrow::arrow_reader::ArrowReaderOptions`]
+    /// (for example parquet [`RowNumber`](parquet::arrow::schema::virtual_type::RowNumber)).
+    ///
+    /// Default empty: identical to upstream DataFusion behavior.
+    pub(crate) virtual_columns: Vec<FieldRef>,
 }
 
 impl ParquetSource {
@@ -318,7 +324,23 @@ impl ParquetSource {
             #[cfg(feature = "parquet_encryption")]
             encryption_factory: None,
             reverse_row_groups: false,
+            virtual_columns: Vec::new(),
         }
+    }
+
+    /// Attach parquet reader virtual columns (extension-type fields such as native row numbers).
+    ///
+    /// These are forwarded to arrow-rs [`ArrowReaderOptions::with_virtual_columns`]; validation
+    /// matches upstream parquet rules (each field must be a virtual extension type).
+    ///
+    /// # Errors
+    ///
+    /// Returns if `virtual_columns` contains a non-virtual Arrow field.
+    pub fn with_virtual_columns(mut self, virtual_columns: Vec<FieldRef>) -> Result<Self> {
+        let _ = parquet::arrow::arrow_reader::ArrowReaderOptions::new()
+            .with_virtual_columns(virtual_columns.clone())?;
+        self.virtual_columns = virtual_columns;
+        Ok(self)
     }
 
     /// Set the `TableParquetOptions` for this ParquetSource.
@@ -486,7 +508,7 @@ impl ParquetSource {
 /// Parses datafusion.common.config.ParquetOptions.coerce_int96 String to a arrow_schema.datatype.TimeUnit
 pub(crate) fn parse_coerce_int96_string(
     str_setting: &str,
-) -> datafusion_common::Result<TimeUnit> {
+) -> Result<TimeUnit> {
     let str_setting_lower: &str = &str_setting.to_lowercase();
 
     match str_setting_lower {
@@ -514,7 +536,7 @@ impl FileSource for ParquetSource {
         object_store: Arc<dyn ObjectStore>,
         base_config: &FileScanConfig,
         partition: usize,
-    ) -> datafusion_common::Result<Arc<dyn FileOpener>> {
+    ) -> Result<Arc<dyn FileOpener>> {
         let expr_adapter_factory = base_config
             .expr_adapter_factory
             .clone()
@@ -568,6 +590,7 @@ impl FileSource for ParquetSource {
             encryption_factory: self.get_encryption_factory_with_config(),
             max_predicate_cache_size: self.max_predicate_cache_size(),
             reverse_row_groups: self.reverse_row_groups,
+            virtual_columns: self.virtual_columns.clone(),
         });
         Ok(opener)
     }
@@ -593,7 +616,7 @@ impl FileSource for ParquetSource {
     fn try_pushdown_projection(
         &self,
         projection: &ProjectionExprs,
-    ) -> datafusion_common::Result<Option<Arc<dyn FileSource>>> {
+    ) -> Result<Option<Arc<dyn FileSource>>> {
         let mut source = self.clone();
         source.projection = self.projection.try_merge(projection)?;
         Ok(Some(Arc::new(source)))
@@ -670,7 +693,7 @@ impl FileSource for ParquetSource {
         &self,
         filters: Vec<Arc<dyn PhysicalExpr>>,
         config: &ConfigOptions,
-    ) -> datafusion_common::Result<FilterPushdownPropagation<Arc<dyn FileSource>>> {
+    ) -> Result<FilterPushdownPropagation<Arc<dyn FileSource>>> {
         let table_schema = self.table_schema.table_schema();
         // Determine if based on configs we should push filters down.
         // If either the table / scan itself or the config has pushdown enabled,
@@ -761,7 +784,7 @@ impl FileSource for ParquetSource {
         &self,
         order: &[PhysicalSortExpr],
         eq_properties: &EquivalenceProperties,
-    ) -> datafusion_common::Result<SortOrderPushdownResult<Arc<dyn FileSource>>> {
+    ) -> Result<SortOrderPushdownResult<Arc<dyn FileSource>>> {
         if order.is_empty() {
             return Ok(SortOrderPushdownResult::Unsupported);
         }
