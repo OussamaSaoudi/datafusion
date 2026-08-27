@@ -218,7 +218,14 @@ fn extract_single_field(base: ColumnarValue, name: ScalarValue) -> Result<Column
             let as_struct_array = as_struct_array(&array)?;
             match as_struct_array.column_by_name(&k) {
                 None => exec_err!("Field {k} not found in struct"),
-                Some(col) => Ok(ColumnarValue::Array(Arc::clone(col))),
+                Some(col) => {
+                    let nulls = NullBuffer::union(as_struct_array.nulls(), col.nulls());
+                    if nulls.as_ref() == col.nulls() {
+                        return Ok(ColumnarValue::Array(Arc::clone(col)));
+                    }
+                    let data = col.to_data().into_builder().nulls(nulls).build()?;
+                    Ok(ColumnarValue::Array(make_array(data)))
+                }
             }
         }
         (DataType::Struct(_), name, _) => exec_err!(
@@ -566,6 +573,45 @@ mod tests {
 
         assert_eq!(result_array.as_ref(), &expected as &dyn Array);
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_applies_parent_struct_nulls() -> Result<()> {
+        let values = Int32Array::from(vec![Some(1), Some(2), None]);
+        let fields: Fields = vec![Field::new("a", DataType::Int32, true)].into();
+        let struct_array = StructArray::new(
+            fields,
+            vec![Arc::new(values) as ArrayRef],
+            Some(NullBuffer::from(vec![true, false, true])),
+        );
+
+        let result = extract_single_field(
+            ColumnarValue::Array(Arc::new(struct_array)),
+            ScalarValue::Utf8(Some("a".to_string())),
+        )?;
+        let result = result.into_array(3)?;
+        let expected = Int32Array::from(vec![Some(1), None, None]);
+
+        assert_eq!(result.as_ref(), &expected as &dyn Array);
+        Ok(())
+    }
+
+    #[test]
+    fn test_get_field_keeps_child_nulls_without_parent_nulls() -> Result<()> {
+        let values = Int32Array::from(vec![Some(1), None]);
+        let fields: Fields = vec![Field::new("a", DataType::Int32, true)].into();
+        let struct_array =
+            StructArray::new(fields, vec![Arc::new(values) as ArrayRef], None);
+
+        let result = extract_single_field(
+            ColumnarValue::Array(Arc::new(struct_array)),
+            ScalarValue::Utf8(Some("a".to_string())),
+        )?;
+        let result = result.into_array(2)?;
+        let expected = Int32Array::from(vec![Some(1), None]);
+
+        assert_eq!(result.as_ref(), &expected as &dyn Array);
         Ok(())
     }
 
